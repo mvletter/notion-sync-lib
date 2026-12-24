@@ -1032,12 +1032,24 @@ def _delete_block_recursive(client: RateLimitedNotionClient, block_id: str) -> i
     Returns:
         Number of blocks deleted (including children).
     """
-    # Build a complete tree of block IDs to delete (depth-first)
+    # Build a complete tree of block IDs to delete (depth-first).
+    # The root block_id's own archived state is unknown here (we only ever
+    # fetch *children*, never the block itself) — it defaults to False and
+    # falls back to the archived-error detection below if it turns out to
+    # already be archived.
     to_process = [block_id]
-    all_blocks = []  # List of (block_id, depth) tuples
+    order = []  # block IDs in discovery order (deduplicated below)
+    # Every block gets recorded twice: once as a discovered child (with its
+    # real archived flag) and once as `current_id` on its own turn through
+    # the loop (where its archived state is unknown). Track archived as a
+    # dict keyed by block_id, set-once, so the real flag from the first form
+    # is never overwritten by the unknown-defaults-to-False second form.
+    archived_by_id: dict[str, bool] = {}
 
     while to_process:
         current_id = to_process.pop(0)
+        order.append(current_id)
+        archived_by_id.setdefault(current_id, False)
 
         # Fetch children
         try:
@@ -1047,31 +1059,42 @@ def _delete_block_recursive(client: RateLimitedNotionClient, block_id: str) -> i
             # Add children to front of processing queue (depth-first)
             to_process = child_ids + to_process
 
-            # Record this block and its depth (children come before parents)
-            all_blocks.extend((child_id, 0) for child_id in child_ids)
-            all_blocks.append((current_id, 0))
+            # Record whether Notion already reports each child as archived
+            for c in children:
+                archived_by_id[c["id"]] = c.get("archived", False)
         except Exception as e:
             # Block might not support children, that's ok
             logger.debug(f"Could not fetch children for {current_id}: {e}")
-            all_blocks.append((current_id, 0))
 
     # Delete in reverse order (children before parents)
     # Use a set to deduplicate block IDs
     seen = set()
     to_delete = []
-    for block_id, _ in reversed(all_blocks):
+    for block_id in reversed(order):
         if block_id not in seen:
             seen.add(block_id)
-            to_delete.append(block_id)
+            to_delete.append((block_id, archived_by_id.get(block_id, False)))
 
     # Execute deletes
     deleted_count = 0
-    for block_id in to_delete:
+    for block_id, archived in to_delete:
+        if archived:
+            # Already archived — deleting it would fail with "Can't edit
+            # block that is archived" for no reason, the target state
+            # (gone) already holds. Same skip as modify.py::delete_all_blocks.
+            logger.debug(f"Skipping already-archived block {block_id}")
+            continue
         try:
             client.delete_block(block_id=block_id)
             deleted_count += 1
         except Exception as e:
-            logger.warning(f"Failed to delete block {block_id}: {e}")
+            if "archived" in str(e).lower():
+                # Became archived between fetch and delete (or was the root
+                # block, whose own archived state we never checked) — same
+                # harmless case as the pre-checked skip above.
+                logger.debug(f"Block {block_id} already archived, skipping: {e}")
+            else:
+                logger.warning(f"Failed to delete block {block_id}: {e}")
 
     return deleted_count
 
