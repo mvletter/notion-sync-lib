@@ -1437,6 +1437,23 @@ def execute_diff(
                             )
                             last_block_id = result["results"][0]["id"]
                             stats["replaced"] = stats.get("replaced", 0) + 1
+                        elif "Invalid URL" in err_str and "for blockType" in err_str:
+                            # Notion rejects some syntactically valid external URLs
+                            # outright (e.g. a CDN mirror URL with no recognizable
+                            # file extension) — a content problem at the source, not
+                            # a transient failure. Failing the whole sync over one
+                            # block loses every other change on the page; instead
+                            # leave this block exactly as it was on Notion (same
+                            # outcome as KEEP) and keep going.
+                            logger.warning(
+                                "UPDATE at index %d failed with a URL Notion rejects "
+                                "as invalid for blockType %s — leaving the existing "
+                                "block in place, content at the source needs fixing: %s",
+                                op["index"], block_type, update_err,
+                            )
+                            last_block_id = op["notion_block_id"]
+                            stats["kept"] += 1
+                            stats["invalid_url_skipped"] = stats.get("invalid_url_skipped", 0) + 1
                         else:
                             raise
 
